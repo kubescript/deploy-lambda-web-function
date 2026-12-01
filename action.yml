@@ -1,0 +1,177 @@
+name: 'Deploy to AWS Lambda Web Functions'
+description: 'Upload a deployment package to a versioned S3 bucket and create a new AWS Lambda Web Functions revision'
+author: 'KubeScript'
+branding:
+  icon: 'zap'
+  color: 'orange'
+
+inputs:
+  function-name:
+    description: 'Web Function name'
+    required: true
+  package:
+    description: 'Local path to the deployment package (.zip, up to 512 MB unzipped)'
+    required: true
+  artifacts-bucket:
+    description: 'S3 bucket for the packages. Must have versioning enabled and allow lambda.amazonaws.com to read it'
+    required: true
+  artifacts-prefix:
+    description: 'Key prefix inside the bucket. Empty = bucket root'
+    required: false
+    default: ''
+  version:
+    description: 'Version segment of the key: <artifacts-prefix>/<version>/<package file name>. Also used as the revision description when description is empty'
+    required: false
+    default: '${{ github.sha }}'
+  runtime:
+    description: 'Runtime identifier (e.g. nodejs24.x)'
+    required: false
+    default: 'nodejs24.x'
+  execution-role-arn:
+    description: 'IAM role the function assumes (trust principal lambda.amazonaws.com). The caller needs iam:PassRole on it'
+    required: true
+  network-connector-arn:
+    description: 'Version-qualified ARN of the egress network connector (VPC access). Only for HomeRegion endpoints. Empty = no VPC'
+    required: false
+    default: ''
+  timeout-seconds:
+    description: 'Maximum duration of a request, including the whole streamed response (3-900). Empty = service default (30)'
+    required: false
+    default: ''
+  max-concurrency-per-environment:
+    description: 'Concurrent requests per execution environment (1-128). Empty = service default (64)'
+    required: false
+    default: ''
+  environment-variables:
+    description: 'Environment variables of the revision, one KEY=VALUE per line. Revisions do not inherit settings: list them all. Do not put secrets here'
+    required: false
+    default: ''
+  description:
+    description: 'Revision description. Empty = version'
+    required: false
+    default: ''
+  kms-key-arn:
+    description: 'KMS key for the revision code and environment variables. Empty = AWS managed key'
+    required: false
+    default: ''
+  application-log-level:
+    description: 'Application log level: TRACE, DEBUG, INFO, WARN or ERROR. Empty = service default'
+    required: false
+    default: ''
+  log-group:
+    description: 'CloudWatch Logs log group. Empty = /aws/lambda/web/<function-name>'
+    required: false
+    default: ''
+  wait:
+    description: 'Wait until the revision is Active (fails the step if it ends Failed)'
+    required: false
+    default: 'true'
+  endpoint-name:
+    description: 'Endpoint with auto-deployment Disabled to route to the new revision after it is Active. Empty = do not touch endpoints (LatestRevision endpoints follow on their own)'
+    required: false
+    default: ''
+  endpoint-weight:
+    description: 'Percentage of endpoint-name traffic for the new revision (1-100). Below 100, the rest stays on the revision currently at the top weight'
+    required: false
+    default: '100'
+  role-to-assume:
+    description: 'IAM role ARN to assume via OIDC (requires id-token: write). Empty = credentials already configured in the job'
+    required: false
+    default: ''
+  region:
+    description: 'AWS Region. Empty = AWS_REGION / AWS_DEFAULT_REGION from the job'
+    required: false
+    default: ''
+  install-aws-cli:
+    description: 'Install the latest AWS CLI v2 when the runner CLI does not have the lambda-web commands: auto, always or never'
+    required: false
+    default: 'auto'
+
+outputs:
+  revision-id:
+    description: 'ID of the new revision'
+    value: ${{ steps.revision.outputs.revision-id }}
+  s3-key:
+    description: 'S3 key of the uploaded package'
+    value: ${{ steps.upload.outputs.key }}
+  s3-version-id:
+    description: 'S3 object version the revision is pinned to'
+    value: ${{ steps.upload.outputs.version-id }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve settings
+      id: resolve
+      shell: bash
+      env:
+        FUNCTION_NAME: ${{ inputs.function-name }}
+        PACKAGE: ${{ inputs.package }}
+        ARTIFACTS_BUCKET: ${{ inputs.artifacts-bucket }}
+        ARTIFACTS_PREFIX: ${{ inputs.artifacts-prefix }}
+        VERSION: ${{ inputs.version }}
+        TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        MAX_CONCURRENCY: ${{ inputs.max-concurrency-per-environment }}
+        APPLICATION_LOG_LEVEL: ${{ inputs.application-log-level }}
+        WAIT: ${{ inputs.wait }}
+        ENDPOINT_NAME: ${{ inputs.endpoint-name }}
+        ENDPOINT_WEIGHT: ${{ inputs.endpoint-weight }}
+        INSTALL_AWS_CLI: ${{ inputs.install-aws-cli }}
+        REGION: ${{ inputs.region }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/resolve.sh"
+
+    - name: Configure AWS credentials (OIDC)
+      if: inputs.role-to-assume != ''
+      uses: aws-actions/configure-aws-credentials@v6
+      with:
+        role-to-assume: ${{ inputs.role-to-assume }}
+        aws-region: ${{ steps.resolve.outputs.region }}
+
+    - name: Set up AWS CLI
+      shell: bash
+      env:
+        INSTALL_AWS_CLI: ${{ inputs.install-aws-cli }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/aws-cli.sh"
+
+    - name: Upload package
+      id: upload
+      shell: bash
+      env:
+        AWS_REGION: ${{ steps.resolve.outputs.region }}
+        PACKAGE: ${{ inputs.package }}
+        ARTIFACTS_BUCKET: ${{ inputs.artifacts-bucket }}
+        KEY: ${{ steps.resolve.outputs.key }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/upload.sh"
+
+    - name: Create revision
+      id: revision
+      shell: bash
+      env:
+        AWS_REGION: ${{ steps.resolve.outputs.region }}
+        FUNCTION_NAME: ${{ inputs.function-name }}
+        ARTIFACTS_BUCKET: ${{ inputs.artifacts-bucket }}
+        KEY: ${{ steps.upload.outputs.key }}
+        VERSION_ID: ${{ steps.upload.outputs.version-id }}
+        RUNTIME: ${{ inputs.runtime }}
+        EXECUTION_ROLE_ARN: ${{ inputs.execution-role-arn }}
+        NETWORK_CONNECTOR_ARN: ${{ inputs.network-connector-arn }}
+        TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        MAX_CONCURRENCY: ${{ inputs.max-concurrency-per-environment }}
+        ENVIRONMENT_VARIABLES: ${{ inputs.environment-variables }}
+        DESCRIPTION: ${{ inputs.description || inputs.version }}
+        KMS_KEY_ARN: ${{ inputs.kms-key-arn }}
+        APPLICATION_LOG_LEVEL: ${{ inputs.application-log-level }}
+        LOG_GROUP: ${{ inputs.log-group }}
+        WAIT: ${{ inputs.wait }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/revision.sh"
+
+    - name: Route endpoint
+      if: inputs.endpoint-name != ''
+      shell: bash
+      env:
+        AWS_REGION: ${{ steps.resolve.outputs.region }}
+        FUNCTION_NAME: ${{ inputs.function-name }}
+        ENDPOINT_NAME: ${{ inputs.endpoint-name }}
+        ENDPOINT_WEIGHT: ${{ inputs.endpoint-weight }}
+        REVISION_ID: ${{ steps.revision.outputs.revision-id }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/route.sh"
